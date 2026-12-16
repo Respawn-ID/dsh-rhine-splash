@@ -7,7 +7,8 @@
   <style>
     /* Stand-ins for the app's tokens, so the to-do styles from lib/client.js
        render as in the app. The markup mirrors TodoWidget. URL:
-       ?mode=bar|rail  ?nobill  ?empty  ?closed  ?dshm adds dsh-m's footer rules and its
+       ?mode=bar|rail  ?nobill  ?empty  ?closed  ?items adds Harness 0.3's list item
+       wrappers  ?dshm adds dsh-m's footer rules and its
        Plugin market entry (they share the slot)  ?at=<ms> freezes every animation
        at that time  ?shot hides the controls  #dark */
     body {
@@ -135,6 +136,9 @@
         ]))
       }
       if (params.has('dshm') && mode === 'bar') foot.append(el('button', { type: 'button', class: 'dshm-entry', text: '插件市场' }))
+      if (params.has('items')) {
+        for (const item of [...foot.children]) foot.append(el('div', { 'data-slot-item': '', style: 'display:contents' }, [item]))
+      }
 
       if (!params.has('closed')) {
         const sections = ['pending', 'done', 'running'].filter((kind) => groups[kind].length).map((kind) => el('section', { class: 'rl-todo-group', 'data-kind': kind }, [
@@ -162,7 +166,7 @@
       }
 
       if (!params.has('shot')) {
-        const links = [['bar', '?mode=bar'], ['no billing', '?mode=bar&nobill'], ['rail', '?mode=rail'], ['empty', `?mode=${mode}&empty`], ['closed', `?mode=${mode}&closed`], ['dark', `${location.search}#dark`]]
+        const links = [['bar', '?mode=bar'], ['0.3', '?items'], ['no billing', '?mode=bar&nobill'], ['rail', '?mode=rail'], ['empty', `?mode=${mode}&empty`], ['closed', `?mode=${mode}&closed`], ['dark', `${location.search}#dark`]]
         for (const [label, href] of links) document.getElementById('ctl').append(el('a', { href, text: label }))
         document.getElementById('ctl').lastChild.onclick = () => setTimeout(() => location.reload())
       }
