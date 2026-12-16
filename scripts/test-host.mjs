@@ -799,6 +799,7 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   assert.deepEqual(first.result.ledger, { seen: usage().seen, cost: cost(usage().seen), currency: 'CNY', model: 'deepseek-flash', at: now });
   assert.deepEqual(blank, emptyRecords(), 'pure helpers do not mutate');
   assert.equal(step(first.doc, usage()).result.added, 0);
+  assert.equal(step(first.doc, { ...usage(), at: now + 1000 }).result.ledger.at, now, 'an unchanged observation keeps its timestamp');
   const higher = usage('a', { miss: 2000000, hit: 500000, out: 200000 }, { peak: false });
   const second = step(first.doc, higher);
   assert.equal(second.result.added, cost({ miss: 1000000, hit: 0, out: 100000 }, false));
@@ -958,6 +959,24 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   assert.deepEqual(restoredRun.doc.billDays, first.doc.billDays);
   const expiredDisk = step({ ...blank, billDays: expiredUsd }, recover);
   assert.deepEqual(expiredDisk.doc.billDays, recover.billDays, 'ignore expired currency on disk before merging');
+  // An unchanged usage refresh can keep the ledger active after all its days expired.
+  const foreign = step(blank, usage('a', undefined, { currency: 'USD', at: now + 1 })).doc;
+  const oldUsd = { ...foreign.billDays, days: { [oldDay]: foreign.billDays.days[day] } };
+  const refreshed = { ...recover, billDays: oldUsd, ledgers: foreign.ledgers };
+  rejectRecovery(first.doc, refreshed, 'expired billing days cannot hide a live ledger currency conflict');
+  assert.equal(step(first.doc, { ...refreshed, reconcile: false }).result, null, 'also protect the first import');
+  rejectRecovery(first.doc, { ...refreshed, ledgers: { a: { ...undated, currency: 'USD' } } }, 'v1 ledgers can be undated');
+  const inactive = { a: { ...foreign.ledgers.a, at: now - 63 * 86400000 } };
+  rejectRecovery({ ...foreign, ledgers: inactive }, { ...recover, billDays: blank.billDays }, 'a retained disk day keeps its ledger');
+  rejectRecovery({ ...blank, ledgers: first.doc.ledgers }, { ...recover, billDays: foreign.billDays, ledgers: inactive },
+    'a retained browser day keeps its ledger');
+  for (const ledgers of [inactive, first.doc.ledgers]) {
+    const restored = step(first.doc, { ...refreshed, ledgers }).doc;
+    assert.deepEqual(restored.runDays, ran.doc.runDays, 'inactive or compatible ledgers allow run recovery');
+    assert.deepEqual(restored.ledgers, first.doc.ledgers);
+  }
+  const inactiveDisk = step({ ...blank, billDays: oldUsd, ledgers: inactive }, recover);
+  assert.deepEqual(inactiveDisk.doc.ledgers, recover.ledgers, 'the incoming day cannot revive an expired disk ledger');
   rejectRecovery(first.doc, { billDays: usdAt(localDay(boundary)) }, 'the oldest retained day still enforces currency');
   const expiredRuns = (ms) => ({ v: 1, days: { [oldDay]: { runs: 1, ms, longest: ms } } });
   const withExpiredRun = { ...ran.doc.runDays, days: { ...expiredRuns(3000).days, ...ran.doc.runDays.days } };
@@ -1000,6 +1019,29 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal((await a.request([], { raw: 'x'.repeat(512 * 1024 + 1) })).code, 413);
     assert.equal((await a.request([], { raw: '{' })).code, 400);
     assert.deepEqual((await a.request([{}, { ...usage(), hour: -1 }])).value.results, [null, null]);
+
+    // Keep the entire recovery snapshot in one request and one file commit.
+    const snapshots = host(join(base, 'snapshot', 'sessions')); hosts.push(snapshots);
+    const snapshotPath = join(base, 'snapshot', 'rhine-splash', 'records.json');
+    const headers = { 'x-rhine-splash': '1', 'x-rhine-import': '1' };
+    const snapshot = { ...recover, billDays: bulk(1), ledgers: Object.fromEntries(ids.map((id) => [id, first.doc.ledgers.a])) };
+    assert.ok(Buffer.byteLength(JSON.stringify({ ops: [snapshot] })) > 512 * 1024);
+    assert.equal((await snapshots.request([snapshot])).code, 413);
+    assert.equal((await snapshots.request([run], { headers })).code, 400);
+    assert.equal((await snapshots.request([snapshot, run], { headers })).code, 400);
+    assert.equal((await snapshots.request([], { headers, raw: 'x'.repeat(16 * 1024 * 1024 + 1) })).code, 413);
+    assert.equal(existsSync(snapshotPath), false);
+    const accepted = await snapshots.request([snapshot], { headers });
+    assert.deepEqual(accepted.value.results, [{ applied: true }]);
+    const savedSnapshot = readFileSync(snapshotPath, 'utf8'), savedRecords = JSON.parse(savedSnapshot);
+    assert.equal(savedRecords.rev, accepted.value.rev);
+    assert.deepEqual(savedRecords.ledgers, snapshot.ledgers);
+    assert.deepEqual(savedRecords.billDays, snapshot.billDays);
+    assert.deepEqual(savedRecords.runDays, snapshot.runDays);
+    const clash = { ...snapshot, billDays: bulk(2), runDays: step(blank, { ...run, ms: run.ms + 500 }).doc.runDays };
+    assert.deepEqual((await snapshots.request([clash], { headers })).value.results, [null]);
+    assert.ok(readFileSync(snapshotPath, 'utf8') === savedSnapshot, 'conflicting runs must also reject the large billing update');
+
     await a.request([usage(), higher]);
     await b.request([usage(), higher, usage('b')]);
     await a.flush(); await b.flush();
@@ -1016,6 +1058,7 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal(existsSync(join(folder, 'records.lock')), false);
     await b.request([{ ...run, endedAt: now + 500 }]); await b.flush();
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).runDays.days[day].runs, 1);
+    assert.equal((await a.request()).value.doc.runEnds.a, now);
     await a.request([usage('concurrent-a')]); await b.request([usage('concurrent-b')]);
     await Promise.all([a.flush(), b.flush()]);
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['concurrent-a']);
@@ -1066,6 +1109,15 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal(committed.runDays.days[day].ms, 4500);
     assert.ok(committed.ledgers.pending);
     assert.deepEqual(committed.ledgers.mixed, mixed.value.results[0].ledger);
+
+    // Retrying a mixed POST must not replay already persisted usage as a reset.
+    const repeated = [{ type: 'import', origin: 'repeat', reconcile: true }, rapid(1000000), rapid(2000000)];
+    const recorded = await importer.request(repeated);
+    assert.equal(recorded.value.results[2].ledger.cost, 4);
+    const duplicate = await importer.request(repeated);
+    assert.deepEqual(duplicate.value.results.slice(1).map((row) => row.added), [0, 0]);
+    assert.deepEqual(duplicate.value.results[1].ledger, recorded.value.results[2].ledger);
+    assert.equal(JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8')).ledgers.rapid.cost, 4);
 
     // A failed import must not leak into GET or a later ordinary flush.
     const pendingImport = { type: 'import', origin: 'pending', reconcile: true, alerts };

@@ -2765,7 +2765,7 @@ function localDayClient(time) {
   };
   await scenario({ stored, fetcher }, async ({ internals: i, advance, memory }) => {
     await settleRecords(); assert.equal(typeof releaseImport, 'function');
-    assert.equal(i.records.getSnapshot().mode, 'file');
+    assert.equal(i.records.getSnapshot().mode, 'browser');
     assert.equal(JSON.parse(memory.get('rhine-splash:bill-days')).days[day].sessions.legacy, 2, 'the browser copy stays intact until the import lands');
     const observed = i.recordUsage('new', { uncachedInputTokens: 1000000 }, 'deepseek-flash', 'CNY');
     i.writeRunLog(i.addRun(i.readRunLog(), { day, ms: 3000 }), { sessionId: 'new', day, ms: 3000, endedAt: Date.now() });
@@ -2777,6 +2777,32 @@ function localDayClient(time) {
     assert.deepEqual(i.readDayLog(), doc.billDays);
     assert.deepEqual(i.readLedger('new'), doc.ledgers.new);
     assert.deepEqual(JSON.parse(memory.get('rhine-splash:run-days')), doc.runDays);
+  });
+}
+
+// The complete recovery snapshot is a single bounded transaction, even
+// when retained ledgers alone exceed the ordinary 512 KiB POST limit.
+{
+  const at = Date.now(), stored = { 'rhine-splash:records-imported': '1' };
+  const ledger = { at, model: 'deepseek-flash', currency: 'CNY', seen: { miss: 1000000, hit: 0, out: 0 }, cost: 2 };
+  for (let i = 0; i < 5000; i++) stored['rhine-splash:bill:session-' + i] = JSON.stringify(ledger);
+  let doc = emptyRecords(), imports = 0;
+  const fetcher = async (url, init) => {
+    if (!url.startsWith('/rhine-splash/records')) return { ok: false };
+    if (init.method === 'GET') return { ok: true, json: async () => ({ status: 'ready', rev: doc.rev, doc: structuredClone(doc) }) };
+    imports++;
+    const { ops } = JSON.parse(init.body);
+    if (init.headers['x-rhine-import'] !== '1' || ops.length !== 1 || ops[0].type !== 'import'
+      || Buffer.byteLength(init.body) <= 512 * 1024 || Buffer.byteLength(init.body) > 16 * 1024 * 1024) return { ok: false };
+    const applied = applyRecordOp(doc, ops[0]); doc = applied.doc;
+    return { ok: true, json: async () => ({ status: 'ready', results: [applied.result] }) };
+  };
+  await scenario({ stored, fetcher }, async ({ internals: i }) => {
+    await settleRecords();
+    assert.equal(imports, 1);
+    assert.equal(i.records.getSnapshot().mode, 'file');
+    assert.equal(Object.keys(doc.ledgers).length, 5000);
+    assert.deepEqual(i.readLedger('session-4999'), ledger);
   });
 }
 
@@ -2815,6 +2841,21 @@ function localDayClient(time) {
     advance(499); await settleRecords(); assert.equal(calls, batched);
     advance(1); await settleRecords(); assert.equal(calls, batched + 1);
     assert.equal(doc.alerts.balance.limit, 200);
+    // A run end already seen by the host must be corrected without rolling
+    // back a newer run that was queued during the POST.
+    const endedAt = Date.now(), day = i.dayKey(endedAt);
+    const run = { type: 'run', day, ms: 2000, endedAt, sessionId: 'racing' };
+    doc = applyRecordOp(doc, run).doc;
+    deferred = true;
+    const finish = (op) => i.writeRunLog(i.addRun(i.readRunLog(), op), op);
+    finish({ ...run, ms: 3000 });
+    advance(500); await settleRecords();
+    finish({ ...run, ms: 4000, sessionId: 'newer' });
+    release(); await settleRecords();
+    assert.equal(i.readRunLog().days[day].runs, 2);
+    advance(500); await settleRecords();
+    assert.equal(i.readRunLog().days[day].ms, 6000);
+    assert.deepEqual(i.readRunLog(), doc.runDays);
   });
 }
 console.log('Record adapter race tests passed (failed import recovery, malformed legacy keys, import rebasing, in-flight observations, successful retry, 200-op batching).');
@@ -2871,6 +2912,21 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
     assert.deepEqual(i.readDayLog(), doc.billDays);
   });
 
+  // Another window has already logged this run while the first GET is pending.
+  const endedAt = Date.now(), day = localDayClient(endedAt);
+  const run = { type: 'run', sessionId: 'together', endedAt, ms: 3000, day };
+  doc = applyRecordOp(emptyRecords(), run).doc;
+  slow = true;
+  await scenario({ stored: { 'rhine-splash:records-imported': '1' }, fetcher }, async ({ internals: i, advance, memory }) => {
+    const finish = (op) => i.writeRunLog(i.addRun(i.readRunLog(), op), op);
+    finish({ ...run, endedAt: endedAt + 15000 });
+    finish({ ...run, endedAt: endedAt + 15001, ms: 4200 });
+    release(); await settleRecords();
+    assert.deepEqual(i.readRunLog().days[day], { runs: 2, longest: 4200, ms: 7200 });
+    advance(500); await settleRecords();
+    assert.deepEqual(i.readRunLog(), doc.runDays);
+    assert.deepEqual(JSON.parse(memory.get('rhine-splash:run-days')), doc.runDays);
+  });
   // Yesterday the browser saw 1M tokens and another client saw 2M. Loading the
   // same session before the first GET returns must not bill that difference today.
   const clock = Date.now, now = Date.UTC(2026, 11, 16, 2), at = now - 86400000;
@@ -2959,6 +3015,50 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
         else assert.deepEqual(doc, shared);
       });
     }
+    // A browser-only refresh must not make a stale counter newer than a file reset.
+    let refreshed;
+    await scenario({ stored: storedFor(shared) }, async ({ internals: i, services, memory }) => {
+      await settleRecords();
+      assert.equal(i.records.getSnapshot().mode, 'browser');
+      load(services, 2000000);
+      usage(services).emit({ uncachedInputTokens: 2000000 });
+      refreshed = Object.fromEntries(memory);
+      assert.equal(JSON.parse(refreshed['rhine-splash:bill:a']).at, shared.ledgers.a.at);
+    });
+    doc = structuredClone(shared);
+    doc.ledgers.a.at = now - 1000;
+    doc.ledgers.a.seen.miss = 1000000;
+    await scenario({ stored: refreshed, fetcher }, async ({ internals: i, services, advance }) => {
+      await settleRecords();
+      assert.equal(i.records.getSnapshot().mode, 'file');
+      assert.equal(i.readLedger('a').seen.miss, 1000000);
+      load(services, 1500000);
+      advance(500); await settleRecords();
+      assert.equal(doc.ledgers.a.cost, 5);
+      assert.equal(doc.billDays.days[today].sessions.a, 1);
+    });
+    // Closing during recovery must leave a reset priced against the browser ledger.
+    doc = emptyRecords();
+    let importing;
+    const holdImport = (url, init) => {
+      if (url.startsWith('/rhine-splash/records') && init.method === 'POST') {
+        importing = init.signal;
+        return new Promise(() => {});
+      }
+      return fetcher(url, init);
+    };
+    await scenario({ stored: storedFor(shared), fetcher: holdImport }, async ({ internals: i, services, memory, dispose }) => {
+      await settleRecords();
+      assert.equal(importing?.aborted, false);
+      assert.equal(i.records.getSnapshot().mode, 'browser');
+      load(services, 1000000);
+      dispose(); await settleRecords();
+      assert.equal(importing.aborted, true);
+      const saved = JSON.parse(memory.get('rhine-splash:bill:a'));
+      assert.equal(saved.seen.miss, 1000000);
+      assert.equal(saved.cost, 4);
+      assert.deepEqual(JSON.parse(memory.get('rhine-splash:bill-days')), shared.billDays);
+    });
     // Catching up after a real reset must still bill the post-reset increase.
     doc = structuredClone(shared);
     slow = true;
@@ -3046,6 +3146,60 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
       assert.equal(notifications.length, 1, 'the first increment already crossed the old limit');
       assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
     });
+    // Another window crossed today's daily limit before yesterday's queued
+    // spending was replayed. The session crossing still belongs to A.
+    const midnight = new Date(now).setHours(0, 0, 0, 0);
+    doc = applyRecordOp(shared, { type: 'usage', sessionId: 'b', model, currency: 'CNY',
+      seen: { miss: 10000000, hit: 0, out: 0 }, prices: { CNY: { miss: 2, hit: 0.04, out: 8 }, USD: null },
+      peak: false, at: midnight, day: today, hour: 0 }).doc;
+    doc.alerts.budget = { day: today, daily: [80, 100], ids: { b: { day: today, levels: [80, 100] } } };
+    slow = true;
+    Date.now = () => midnight - 1000;
+    await scenario({ stored: storedFor(shared), fetcher, config: { ...config, budgetDaily: 10, budgetSession: 5 } }, async ({ services, notifications, advance }) => {
+      document.hasFocus = () => false;
+      load(services, 2000000);
+      usage(services).emit({ uncachedInputTokens: 3000000 });
+      Date.now = () => midnight + 1000;
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.equal(doc.alerts.budget.day, today);
+      assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
+      assert.deepEqual(doc.alerts.budget.ids.a.levels, [80, 100]);
+      assert.deepEqual(doc.alerts.budget.ids.b, { day: today, levels: [80, 100] });
+      assert.equal(notifications.length, 1, 'the session crossing must still fire');
+      usage(services).emit({ uncachedInputTokens: 3500000 });
+      advance(500); await settleRecords();
+      assert.equal(notifications.length, 1, "today's daily thresholds must not fire a second time");
+    });
+    Date.now = () => now;
+    // Repeating the full alert history for every startup increment exceeds
+    // the host's 512 KiB limit, even for a single active conversation.
+    doc = structuredClone(shared);
+    slow = true;
+    const ids = Object.fromEntries(Array.from({ length: 300 }, (_, n) => [String(n).padStart(32, '0'), { day: yesterday, levels: [] }]));
+    doc.alerts.budget = { day: today, daily: [], ids };
+    const posts = [], balance = { limit: 1, fired: true };
+    const limited = (url, init) => {
+      if (url.startsWith('/rhine-splash/records') && init.method === 'POST') {
+        posts.push(init.body);
+        if (Buffer.byteLength(init.body) > 512 * 1024) return { ok: false };
+      }
+      return fetcher(url, init);
+    };
+    await scenario({ stored: storedFor(shared), fetcher: limited, config }, async ({ internals: i, services, notifications, advance }) => {
+      document.hasFocus = () => false;
+      load(services, 2000000);
+      i.records.queue({ type: 'alerts', balance });
+      for (let n = 1; n <= 30; n++) usage(services).emit({ uncachedInputTokens: 2000000 + n * 125000 });
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.deepEqual(notifications.map(({ title }) => title), ['budgetNear', 'budgetOver']);
+      assert.equal(posts.length, 1);
+      assert.ok(Buffer.byteLength(posts[0]) <= 512 * 1024);
+      const budgets = JSON.parse(posts[0]).ops.filter((op) => op.type === 'alerts' && op.budget);
+      assert.equal(budgets.length, 1);
+      assert.deepEqual(doc.alerts.balance, balance);
+      assert.deepEqual(doc.alerts.budget, { day: today, daily: [80, 100], ids: { ...ids, a: { day: today, levels: [] } } });
+      assert.equal(doc.ledgers.a.seen.miss, 5750000);
+    });
     // A stalled first read must release pending alerts. Ignore any late response.
     for (const stop of ['timeout', 'dispose']) {
       doc = structuredClone(shared);
@@ -3103,6 +3257,15 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
         assert.equal(notifications.length, 1);
       });
     }
+    // A newer file timestamp cannot resolve incompatible session currencies.
+    doc = structuredClone(shared);
+    const foreign = { ...browser.ledgers.a, currency: 'USD' };
+    await scenario({ stored: { 'rhine-splash:records-imported': '1', 'rhine-splash:bill:a': JSON.stringify(foreign) }, fetcher }, async ({ internals: i, memory }) => {
+      await settleRecords();
+      assert.equal(i.records.getSnapshot().mode, 'browser');
+      assert.deepEqual(JSON.parse(memory.get('rhine-splash:bill:a')), foreign);
+      assert.deepEqual(doc, shared);
+    });
     // The file has more runs, but neither of its 1 s and 3 s runs is the browser's 2 s run.
     doc = structuredClone(shared);
     doc.runDays.days[today] = { runs: 2, ms: 4000, longest: 3000 };
