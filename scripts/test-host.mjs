@@ -828,6 +828,13 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const alerted = step(first.doc, { type: 'alerts', ...alerts }).doc;
   assert.deepEqual(alerted.alerts, alerts);
   assert.equal(step(alerted, { type: 'alerts', balance: null }).doc.alerts.balance, null);
+  const changes = { type: 'budget', budget: { day, daily: [100], ids: { b: { day, levels: [80] } } } };
+  const combined = step(alerted, changes).doc;
+  assert.deepEqual(combined.alerts.budget.daily, [80, 100]);
+  assert.deepEqual(combined.alerts.budget.ids, { ...alerts.budget.ids, ...changes.budget.ids });
+  assert.deepEqual(step(combined, changes).doc, combined);
+  assert.deepEqual(combined.alerts.balance, alerts.balance);
+  assert.equal(step(combined, { type: 'budget', budget: null }).result, null);
   const imported = { type: 'import', origin: 'http://localhost:1234', billDays: second.doc.billDays, ledgers: second.doc.ledgers,
     runDays: ran.doc.runDays, alerts };
   const merged = step(alerted, imported).doc;
