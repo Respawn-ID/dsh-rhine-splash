@@ -2883,8 +2883,9 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
   Date.now = () => now; // Beijing peak hour, 2 per million.
   try {
     const browser = history(1), shared = history(2);
-    const stored = { 'rhine-splash:records-imported': '1', 'rhine-splash:bill:a': JSON.stringify(browser.ledgers.a),
-      'rhine-splash:bill-days': JSON.stringify(browser.billDays) };
+    const storedFor = (state) => ({ 'rhine-splash:records-imported': '1', 'rhine-splash:bill:a': JSON.stringify(state.ledgers.a),
+      'rhine-splash:bill-days': JSON.stringify(state.billDays) });
+    const stored = storedFor(browser);
     const usage = (services) => services.sessions.binding('a').session.projections.faceOf('tokenUsage');
     const load = (services, initial) => {
       services.modelDirectories.directoryFor('a').store.emit({ current: { model } });
@@ -2915,14 +2916,58 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
         }
       });
     }
+    // A confirmed loading prefix is not a reset, even on browser fallback.
+    for (const online of [true, false]) {
+      doc = structuredClone(shared);
+      slow = true;
+      await scenario({ stored: storedFor(shared), fetcher }, async ({ internals: i, services, advance }) => {
+        load(services, 0);
+        usage(services).emit({ uncachedInputTokens: 1000000 });
+        usage(services).emit({ uncachedInputTokens: 2000000 });
+        release(online); await settleRecords(); advance(500); await settleRecords();
+        assert.equal(i.readLedger('a').cost, 4);
+        assert.deepEqual(i.readDayLog(), shared.billDays);
+        assert.deepEqual(doc.billDays, shared.billDays);
+      });
+    }
+    // The projection already matched the 2M baseline before dropping to 1M.
+    // A real reset during the first GET must survive both success and fallback.
+    for (const online of [true, false]) {
+      doc = structuredClone(shared);
+      slow = true;
+      await scenario({ stored: storedFor(shared), fetcher }, async ({ internals: i, services, memory, advance }) => {
+        load(services, 2000000);
+        usage(services).emit({ uncachedInputTokens: 1000000 });
+        release(online); await settleRecords();
+        assert.equal(i.records.getSnapshot().mode, online ? 'file' : 'browser');
+        assert.equal(i.readLedger('a').seen.miss, 1000000, 'keep the reset as the next baseline');
+        usage(services).emit({ uncachedInputTokens: 1500000 });
+        advance(500); await settleRecords();
+        assert.equal(i.readLedger('a').cost, 5);
+        assert.equal(i.readDayLog().days[today].sessions.a, 1);
+        assert.deepEqual(JSON.parse(memory.get('rhine-splash:bill:a')), i.readLedger('a'));
+        if (online) assert.deepEqual(doc.ledgers.a, i.readLedger('a'));
+        else assert.deepEqual(doc, shared);
+      });
+    }
+    // Catching up after a real reset must still bill the post-reset increase.
+    doc = structuredClone(shared);
+    slow = true;
+    await scenario({ stored: storedFor(shared), fetcher }, async ({ internals: i, services, advance }) => {
+      load(services, 2000000);
+      usage(services).emit({ uncachedInputTokens: 1000000 });
+      usage(services).emit({ uncachedInputTokens: 2000000 });
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.equal(i.readLedger('a').cost, 6);
+      assert.equal(doc.billDays.days[today].sessions.a, 2);
+    });
     // An offline launch can place yesterday's already billed tokens in today.
     // The next start cannot safely combine these cumulative copies.
     doc = structuredClone(shared);
     const disconnected = applyRecordOp(browser, { type: 'usage', sessionId: 'a', model, currency: 'CNY',
       seen: { miss: 3000000, hit: 0, out: 0 }, prices: { CNY: { miss: 2, hit: 0.04, out: 8 }, USD: null },
       peak: true, at: now, day: today, hour: new Date(now).getHours() }).doc;
-    const local = { ...stored, 'rhine-splash:bill:a': JSON.stringify(disconnected.ledgers.a), 'rhine-splash:bill-days': JSON.stringify(disconnected.billDays) };
-    await scenario({ stored: local, fetcher }, async ({ internals: i }) => {
+    await scenario({ stored: storedFor(disconnected), fetcher }, async ({ internals: i }) => {
       await settleRecords();
       assert.equal(i.records.getSnapshot().mode, 'browser');
       assert.deepEqual(i.readDayLog(), disconnected.billDays);
@@ -2940,6 +2985,25 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
       usage(services).emit({ uncachedInputTokens: 3000000 });
       advance(500); await settleRecords();
       assert.equal(notifications.length, 1, 'new usage still crosses the daily limit');
+      assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
+    });
+    // Lowering the budget while the GET is pending must not retroactively trigger it.
+    doc = structuredClone(shared);
+    slow = true;
+    const config = { budgetDaily: 10, notifyToast: false, notifySound: false };
+    await scenario({ stored: storedFor(shared), fetcher, config }, async ({ services, configStore, notifications, advance }) => {
+      document.hasFocus = () => false;
+      load(services, 2000000);
+      usage(services).emit({ uncachedInputTokens: 4000000 });
+      const current = configStore.getSnapshot();
+      configStore.emit({ ...current, value: { ...current.value, budgetDaily: 3 } });
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.equal(doc.billDays.days[today].sessions.a, 4);
+      assert.equal(notifications.length, 0, 'budget edits must not replay earlier spending');
+      assert.deepEqual(doc.alerts.budget?.daily ?? [], []);
+      usage(services).emit({ uncachedInputTokens: 4500000 });
+      advance(500); await settleRecords();
+      assert.equal(notifications.length, 1, 'new spending uses the lower budget');
       assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
     });
     // The file has more runs, but neither of its 1 s and 3 s runs is the browser's 2 s run.

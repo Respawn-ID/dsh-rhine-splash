@@ -854,6 +854,30 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal(rejected.doc, source);
     assert.deepEqual(source, before);
   };
+  // After an unpriced model, the ledger can restart below the retained daily total.
+  const priced = step({ ...blank, imported: merged.imported, alerts }, usage('a', { miss: 2000000, hit: 0, out: 0 })).doc;
+  const unpriced = step(priced, usage('a', { miss: 0, hit: 0, out: 0 }, { model: 'unknown', prices: { CNY: null, USD: null } })).doc;
+  const repriced = step(unpriced, usage('a', { miss: 1000000, hit: 0, out: 0 })).doc;
+  assert.equal(repriced.billDays.days[day].sessions.a, 6);
+  assert.equal(repriced.ledgers.a.cost, 2);
+  const runOnly = step(repriced, { ...recover, billDays: repriced.billDays, ledgers: repriced.ledgers });
+  assert.deepEqual(runOnly.doc, { ...repriced, runDays: ran.doc.runDays }, 'identical billing must not block run recovery');
+  const yesterday = new Date(now); yesterday.setDate(yesterday.getDate() - 1);
+  const shifted = { ...repriced.billDays, days: { [localDay(yesterday)]: repriced.billDays.days[day] } };
+  rejectRecovery(repriced, { billDays: shifted, ledgers: repriced.ledgers }, 'the same costs must not be added on a second day');
+  // A large day can include IDs that also exist on Object.prototype.
+  const ids = ['__proto__', 'constructor', ...Array.from({ length: 4000 }, (_, i) => 's' + i)];
+  const bulk = (cost) => ({ ...blank.billDays, days: { [day]: {
+    sessions: Object.fromEntries(ids.map((id) => [id, cost])),
+    models: { ['__proto__']: { ...usage().seen, cost: ids.length * cost } },
+  } } });
+  const batch = (billDays) => ({ ...recover, billDays, ledgers: {} });
+  const small = step(blank, batch(bulk(1))).doc, large = bulk(2);
+  assert.deepEqual(small.billDays, bulk(1));
+  const expanded = step(small, batch(large)).doc;
+  assert.deepEqual(expanded.billDays, large);
+  assert.deepEqual(step(expanded, batch(small.billDays)).doc.billDays, large);
+  assert.deepEqual(small.billDays, bulk(1), 'merging cost maps leaves the inputs untouched');
   // Model and session totals agree, but per-bucket maxima lose an hour or a tariff subtotal.
   for (const timing of [{}, { peak: false }, { hour: (hour + 1) % 24 }]) {
     const branch = step(blank, usage('b', undefined, { model: 'deepseek-pro', ...timing })).doc;
@@ -973,6 +997,13 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     await Promise.all([a.flush(), b.flush()]);
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['concurrent-a']);
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['concurrent-b']);
+    // Startup callbacks can share a millisecond. Preserve their order on disk.
+    const rapid = (miss) => usage('rapid', { miss, hit: 0, out: 0 });
+    const sequence = await a.request([rapid(2000000), rapid(1000000), rapid(1500000)]);
+    await a.flush();
+    const persisted = JSON.parse(readFileSync(file, 'utf8')).ledgers.rapid;
+    assert.equal(persisted.cost, 5, 'the 0.5M after a reset is billable');
+    assert.deepEqual(persisted, sequence.value.results.at(-1).ledger);
     await a.request([usage('lock-retry')]);
     writeFileSync(join(folder, 'records.lock'), 'held');
     const beforeBusy = readFileSync(file, 'utf8');
