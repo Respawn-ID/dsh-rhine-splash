@@ -841,6 +841,23 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const tie = { ...second.doc.ledgers.a, at: now + 1, model: 'later' };
   assert.equal(step(merged, { type: 'import', origin: 'later', ledgers: { a: tie } }).doc.ledgers.a.model, 'later');
   assert.equal(step(merged, { ...imported, origin: 'usd', billDays: usd.doc.billDays }).doc.billDays.currency, 'CNY');
+  const recover = { ...imported, reconcile: true };
+  assert.equal(step(merged, { ...recover, billDays: usd.doc.billDays }).result, null);
+  const divergent = step(blank, usage('b')).doc;
+  const conflict = step(merged, { ...recover, billDays: divergent.billDays, ledgers: divergent.ledgers });
+  assert.equal(conflict.result, null, 'two sessions sharing a model cannot be merged when the totals disagree');
+  assert.equal(conflict.doc, merged);
+  for (const age of [1000, 70 * 86400000]) {
+    const stale = { ...second.doc.ledgers.a, at: now - age };
+    const restored = step(reset.doc, { ...recover, ledgers: { a: stale, b: first.doc.ledgers.a } });
+    assert.deepEqual(restored.doc.ledgers.a, reset.doc.ledgers.a, 'old counters must not undo a reset');
+    assert.deepEqual(restored.doc.ledgers.b, first.doc.ledgers.a);
+  }
+  const recent = { ...reset.doc.ledgers.a, at: now + 1 };
+  assert.deepEqual(step(merged, { ...recover, ledgers: { a: recent } }).doc.ledgers.a, recent);
+  const undated = { ...second.doc.ledgers.a };
+  delete undated.at;
+  assert.deepEqual(step(first.doc, { ...recover, ledgers: { a: undated } }).doc.ledgers.a, undated);
   const moreRuns = step(merged, { type: 'import', origin: 'runs-max', runDays: { v: 1, days: { [day]: { runs: 3, ms: 5000, longest: 2000 } } } }).doc;
   assert.deepEqual(moreRuns.runDays.days[day], { runs: 3, ms: 5000, longest: 3200 });
   const mixedHours = structuredClone(first.doc.billDays); mixedHours.days[day].hours[(hour + 1) % 24] = 10;
@@ -866,17 +883,17 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   assert.ok(pruneRecords(stale, now).runDays.days[localDay(boundary)]);
 
   const base = mkdtempSync(join(tmpdir(), 'rhine-records-')), root = join(base, 'sessions'), folder = join(base, 'rhine-splash'), file = join(folder, 'records.json');
-  const host = (sessionRoot = root, rejection) => {
+  const host = (sessionRoot = root, rejection, connection) => {
     let handler;
     const disposers = [], warnings = [];
     const register = registerStore({ get: (key) => key === 'sessionPersistence' ? (sessionRoot ? { root: sessionRoot } : undefined)
-      : key === 'connection' && rejection ? { requestRejection: () => rejection } : undefined }, { warn: (...args) => warnings.push(args) });
+      : key === 'connection' && rejection ? { requestRejection: () => rejection } : connection }, { warn: (...args) => warnings.push(args) });
     register({ effect: (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') disposers.push(cleanup); },
       webServer: { register: (route) => { assert.equal(route.path, '/rhine-splash/records'); handler = route.handler; return () => {}; } } });
-    const request = async (ops, { headers = { 'x-rhine-splash': '1' }, url = '/rhine-splash/records', raw, method = ops === undefined ? 'GET' : 'POST' } = {}) => {
+    const request = async (ops, { headers = { 'x-rhine-splash': '1' }, url = '/rhine-splash/records', raw, peer, method = ops === undefined ? 'GET' : 'POST' } = {}) => {
       const req = Object.assign(new EventEmitter(), { method, url, headers, socket: { remoteAddress: '127.0.0.1' }, resume() {} });
       const res = { headers: {}, setHeader(key, value) { this.headers[key] = value; }, end(value) { this.body = value; } };
-      const pending = handler(req, res);
+      const pending = handler(req, res, peer);
       if (method === 'POST') { req.emit('data', Buffer.from(raw ?? JSON.stringify({ ops }))); req.emit('end'); }
       await pending;
       return { code: res.statusCode, value: res.body ? JSON.parse(res.body) : undefined };
@@ -889,6 +906,12 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal((await a.request(undefined, { headers: {} })).code, 403);
     const auth = host(root, 401); hosts.push(auth);
     assert.equal((await auth.request()).code, 401);
+    const modern = host(root, undefined, {}); hosts.push(modern);
+    const owner = { peer: { principal: { kind: 'owner' } } };
+    assert.equal((await modern.request()).code, 403);
+    assert.equal((await modern.request([usage()], { peer: { principal: { kind: 'guest' } } })).code, 403);
+    assert.equal((await modern.request(undefined, owner)).value.status, 'ready');
+    assert.equal((await modern.request([], owner)).value.status, 'ready');
     assert.equal((await a.request(undefined, { method: 'PUT' })).code, 405);
     assert.equal((await a.request()).value.status, 'ready');
     assert.deepEqual((await a.request(undefined, { url: '/rhine-splash/records?rev=0' })).value, { status: 'ready', rev: 0, unchanged: true });
@@ -927,6 +950,19 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['lock-retry']);
     await a.request([usage('dispose')]); await a.dispose();
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers.dispose, 'dispose flushes queued operations');
+    const recovery = host(join(base, 'recovery', 'sessions')); hosts.push(recovery);
+    const restored = join(base, 'recovery', 'rhine-splash', 'records.json');
+    const savedBefore = { ...imported, billDays: first.doc.billDays, ledgers: first.doc.ledgers };
+    await recovery.request([savedBefore]);
+    await recovery.flush();
+    const retryImport = { ...imported, reconcile: true };
+    const sync = await recovery.request([retryImport]);
+    assert.equal(sync.value.status, 'ready');
+    const onDisk = JSON.parse(readFileSync(restored, 'utf8'));
+    assert.deepEqual(onDisk.billDays, second.doc.billDays, 'recovery is durable when acknowledged');
+    assert.deepEqual(onDisk.ledgers, second.doc.ledgers);
+    await recovery.request([retryImport]);
+    assert.deepEqual(JSON.parse(readFileSync(restored, 'utf8')).billDays, onDisk.billDays);
     const unavailable = host(null); hosts.push(unavailable);
     assert.deepEqual((await unavailable.request()).value, { status: 'unavailable' });
     assert.deepEqual((await unavailable.request([run])).value, { status: 'unavailable' });

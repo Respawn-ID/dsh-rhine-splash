@@ -2676,6 +2676,75 @@ function localDayClient(time) {
   });
 }
 
+// A previous import marker does not cover usage accumulated during a later outage.
+{
+  const day = localDayClient(Date.now()), origin = 'http://localhost:4173';
+  const ledger = { seen: { miss: 100, hit: 0, out: 0 }, cost: 2, currency: 'CNY', at: Date.now() };
+  const log = { v: 1, currency: 'CNY', days: { [day]: {
+    models: { flash: { ...ledger.seen, cost: 2 } }, sessions: { local: 2 }
+  } } };
+  const runs = { v: 1, days: { [day]: { runs: 2, ms: 4000, longest: 3000 } } };
+  const stored = { 'rhine-splash:records-imported': '1', 'rhine-splash:bill:local': JSON.stringify(ledger),
+    'rhine-splash:bill:expired': JSON.stringify({ ...ledger, at: ledger.at - 70 * 86400000 }),
+    'rhine-splash:bill-days': JSON.stringify(log), 'rhine-splash:run-days': JSON.stringify(runs) };
+  let doc = emptyRecords(), posts = 0, stale = true;
+  doc.imported[origin] = 1;
+  doc.ledgers.remote = ledger;
+  doc.billDays.days[day] = { sessions: { remote: 1 }, models: { pro: { ...ledger.seen, cost: 1 } } };
+  const fetcher = async (url, init) => {
+    if (!url.startsWith('/rhine-splash/records')) return { ok: true, json: async () => ({ status: 'no-key' }) };
+    if (init.method === 'POST') {
+      posts++;
+      const op = JSON.parse(init.body).ops[0];
+      const applied = applyRecordOp(doc, op);
+      if (!stale) doc = applied.doc;
+      return { ok: true, json: async () => ({ status: 'ready', results: [applied.result] }) };
+    }
+    return { ok: true, json: async () => ({ status: 'ready', rev: 0, file: '/test', doc: structuredClone(doc) }) };
+  };
+  await scenario({ stored, fetcher }, async ({ internals: i, memory }) => {
+    await settleRecords();
+    assert.equal(i.records.getSnapshot().mode, 'browser', 'a stale read-back must not replace local data');
+    assert.deepEqual(JSON.parse(memory.get('rhine-splash:bill-days')), log);
+  });
+  stale = false;
+  let saved;
+  await scenario({ stored, fetcher }, async ({ internals: i, memory }) => {
+    await settleRecords();
+    assert.equal(i.records.getSnapshot().mode, 'file');
+    assert.deepEqual(i.readDayLog().days[day].sessions, { local: 2, remote: 1 });
+    assert.deepEqual(i.readRunLog(), runs);
+    assert.deepEqual(i.readLedger('local'), ledger);
+    assert.deepEqual(i.readLedger('remote'), ledger);
+    assert.equal(i.readLedger('expired'), null);
+    saved = Object.fromEntries(memory);
+  });
+  // A minute refresh changes timestamps even when nothing was spent.
+  saved['rhine-splash:bill:local'] = JSON.stringify({ ...ledger, at: ledger.at + 1 });
+  await scenario({ stored: saved, fetcher }, async ({ internals: i }) => {
+    await settleRecords();
+    assert.equal(i.records.getSnapshot().mode, 'file');
+    assert.equal(posts, 2, 'no re-import on a clean restart');
+    assert.deepEqual(i.readDayLog(), doc.billDays);
+  });
+  const reset = { ...ledger, at: ledger.at + 2, seen: { miss: 1, hit: 0, out: 0 } };
+  saved['rhine-splash:bill:local'] = JSON.stringify(reset);
+  await scenario({ stored: saved, fetcher }, async ({ internals: i }) => {
+    await settleRecords();
+    assert.equal(i.records.getSnapshot().mode, 'file');
+    assert.equal(posts, 3);
+    assert.deepEqual(doc.ledgers.local, reset);
+  });
+  const beforeConflict = structuredClone(doc);
+  stored['rhine-splash:bill-days'] = JSON.stringify({ ...log, currency: 'USD' });
+  await scenario({ stored, fetcher }, async ({ internals: i, memory }) => {
+    await settleRecords();
+    assert.equal(i.records.getSnapshot().mode, 'browser');
+    assert.equal(memory.get('rhine-splash:bill-days'), stored['rhine-splash:bill-days']);
+    assert.deepEqual(doc, beforeConflict);
+  });
+}
+
 // Observations made during import are rebased over the merged document.
 {
   let releaseImport, doc = emptyRecords();
