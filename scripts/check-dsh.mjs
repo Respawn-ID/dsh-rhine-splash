@@ -1,6 +1,20 @@
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 
+// Check the services that implement HTTP admission, not unrelated callers.
+// In 0.3 the connection listener and the third HTTP handler argument are
+// both needed. The upgrade handler receives a peer too, in a different slot.
+function hasRequestApi(texts) {
+  const connection = texts.find((text) => /super\(\w+,\s*["']connection["']/.test(text));
+  const server = texts.find((text) => /super\(\w+,\s*["']webServer["']/.test(text));
+  if (!connection || !server) return false;
+  if (/\brequestRejection\s*\(\s*\w+\s*\)\s*\{/.test(connection)) return true;
+  return connection.includes("webserver/authorize") && server.includes("webserver/authorize") &&
+    /\.handler\(\s*\w+\s*,\s*\w+\s*,\s*(?:\w+\.)?peer\s*\)/.test(server);
+}
+
+const fileStore = { root: /\bthis\.root\s*=/, locate: /\blocate\(\w+\)\s*\{/, list: /\blist\(\w*\)\s*\{/ };
+
 const CONTRACTS = [
   { feature: "host", needles: ['"webserver/index-inject"', "settings.configure", "webServer.register"] },
   { feature: "theme", needles: ["--dsw-alias-bg-base", "data-ds-dark-theme"] },
@@ -8,11 +22,14 @@ const CONTRACTS = [
   { feature: "settings", needles: ['"settings.section"', '"plugins.row.config"', "whileServed", "SettingsFormModel", "settingsNumberField", "settingsTextField"] },
   { feature: "heroBackground", needles: ["data-phase"] },
   { feature: "notify", needles: ["sessionStatus", "completionUnread", "pendingInteraction", '"plan-review"', "openSession", "selection"] },
+  { feature: "windowsNotify", http: true, needles: ["webServer.register"] },
+  { feature: "update", http: true, needles: ["webServer.register"] },
+  { feature: "records", http: true, files: ["root"], needles: ["webServer.register", "sessionPersistence"] },
   { feature: "todo", needles: ['"sidebar.session.row.hover"', "sessionStatus", "completionUnread", "pendingInteraction", '"plan-review"', "openSession", '"sidebar.footer.action"'] },
-  { feature: "billing", needles: ['"sidebar.footer.action"', "binding(", "faceOf", '"tokenUsage"', "directoryFor", "pluginNavigation", "openBundle", "credentials.resolve", "requestRejection"] },
+  { feature: "billing", http: true, needles: ['"sidebar.footer.action"', "binding(", "faceOf", '"tokenUsage"', "directoryFor", "pluginNavigation", "openBundle", "credentials.resolve"] },
   { feature: "cost", needles: ["selectPanel", "panelInfo", "activePanelId", '"main"'] },
   { feature: "effort", needles: ['"conversation.input.right"', "directoryFor", "subagentAddress", "useDismissOnOutsidePointer"] },
-  { feature: "archives", needles: ['"sidebar.workspaces.session.menu.item"', '"settings.section"', '"shell.overlay"', "archivedSessionIds", "unarchiveSession", "unpinSession", "detachSession", "sessionPersistence", "requestRejection", "api-session/removed", "missingSessionPaths", "invalidSessionPaths", "coldLogMemo", "sessionProjectionCache", "requireTable", "searchSessions"] },
+  { feature: "archives", http: true, files: ["root", "locate", "list"], needles: ['"sidebar.workspaces.session.menu.item"', '"settings.section"', '"shell.overlay"', "archivedSessionIds", "unarchiveSession", "unpinSession", "detachSession", "sessionPersistence", "api-session/removed", "missingSessionPaths", "invalidSessionPaths", "coldLogMemo", "sessionProjectionCache", "requireTable", "searchSessions"] },
   { feature: "answerNow", needles: ["sessionStatus", "async cancel()", "\"queue\"", "userText", "\"conversation.user.text.node\"", "data-chat-flow-key", "\"data-chat-running\""] },
   { feature: "command", needles: ["popupSelect", "available(", "SettingsFormModel"] }
 ];
@@ -98,8 +115,12 @@ try {
   const { texts, version } = (await stat(target)).isDirectory() ? await fromDirectory(target) : await fromAsar(target);
   if (version !== undefined) console.log("Harness version: " + version);
   let failed = 0;
-  for (const { feature, needles } of CONTRACTS) {
+  const requestApi = hasRequestApi(texts);
+  const jsonl = texts.find((text) => text.includes("session-persistence-jsonl") && fileStore.root.test(text));
+  for (const { feature, needles, http, files } of CONTRACTS) {
     const missing = needles.filter((needle) => !texts.some((text) => text.includes(needle)));
+    if (http && !requestApi) missing.push("connection.requestRejection or webserver/authorize + handler(req, res, peer)");
+    for (const name of files ?? []) if (!jsonl || !fileStore[name].test(jsonl)) missing.push("JSONL sessionPersistence." + name);
     if (missing.length) failed++;
     console.log(feature + ": " + (missing.length ? "MISSING: " + missing.join(", ") : "ok"));
   }

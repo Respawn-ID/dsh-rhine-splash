@@ -799,6 +799,7 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   assert.deepEqual(first.result.ledger, { seen: usage().seen, cost: cost(usage().seen), currency: 'CNY', model: 'deepseek-flash', at: now });
   assert.deepEqual(blank, emptyRecords(), 'pure helpers do not mutate');
   assert.equal(step(first.doc, usage()).result.added, 0);
+  assert.equal(step(first.doc, { ...usage(), at: now + 1000 }).result.ledger.at, now, 'an unchanged observation keeps its timestamp');
   const higher = usage('a', { miss: 2000000, hit: 500000, out: 200000 }, { peak: false });
   const second = step(first.doc, higher);
   assert.equal(second.result.added, cost({ miss: 1000000, hit: 0, out: 100000 }, false));
@@ -827,6 +828,13 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const alerted = step(first.doc, { type: 'alerts', ...alerts }).doc;
   assert.deepEqual(alerted.alerts, alerts);
   assert.equal(step(alerted, { type: 'alerts', balance: null }).doc.alerts.balance, null);
+  const changes = { type: 'budget', budget: { day, daily: [100], ids: { b: { day, levels: [80] } } } };
+  const combined = step(alerted, changes).doc;
+  assert.deepEqual(combined.alerts.budget.daily, [80, 100]);
+  assert.deepEqual(combined.alerts.budget.ids, { ...alerts.budget.ids, ...changes.budget.ids });
+  assert.deepEqual(step(combined, changes).doc, combined);
+  assert.deepEqual(combined.alerts.balance, alerts.balance);
+  assert.equal(step(combined, { type: 'budget', budget: null }).result, null);
   const imported = { type: 'import', origin: 'http://localhost:1234', billDays: second.doc.billDays, ledgers: second.doc.ledgers,
     runDays: ran.doc.runDays, alerts };
   const merged = step(alerted, imported).doc;
@@ -841,6 +849,93 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const tie = { ...second.doc.ledgers.a, at: now + 1, model: 'later' };
   assert.equal(step(merged, { type: 'import', origin: 'later', ledgers: { a: tie } }).doc.ledgers.a.model, 'later');
   assert.equal(step(merged, { ...imported, origin: 'usd', billDays: usd.doc.billDays }).doc.billDays.currency, 'CNY');
+  const recover = { ...imported, reconcile: true };
+  assert.equal(step(merged, { ...recover, billDays: usd.doc.billDays }).result, null);
+  const divergent = step(blank, usage('b')).doc;
+  const conflict = step(merged, { ...recover, billDays: divergent.billDays, ledgers: divergent.ledgers });
+  assert.equal(conflict.result, null, 'two sessions sharing a model cannot be merged when the totals disagree');
+  assert.equal(conflict.doc, merged);
+  const rejectRecovery = (source, changes, reason) => {
+    const before = structuredClone(source);
+    const rejected = step(source, { ...recover, ...changes });
+    assert.equal(rejected.result, null, reason);
+    assert.equal(rejected.doc, source);
+    assert.deepEqual(source, before);
+  };
+  // After an unpriced model, the ledger can restart below the retained daily total.
+  const priced = step({ ...blank, imported: merged.imported, alerts }, usage('a', { miss: 2000000, hit: 0, out: 0 })).doc;
+  const unpriced = step(priced, usage('a', { miss: 0, hit: 0, out: 0 }, { model: 'unknown', prices: { CNY: null, USD: null } })).doc;
+  const repriced = step(unpriced, usage('a', { miss: 1000000, hit: 0, out: 0 })).doc;
+  assert.equal(repriced.billDays.days[day].sessions.a, 6);
+  assert.equal(repriced.ledgers.a.cost, 2);
+  const runOnly = step(repriced, { ...recover, billDays: repriced.billDays, ledgers: repriced.ledgers });
+  assert.deepEqual(runOnly.doc, { ...repriced, runDays: ran.doc.runDays }, 'identical billing must not block run recovery');
+  const yesterday = new Date(now); yesterday.setDate(yesterday.getDate() - 1);
+  const shifted = { ...repriced.billDays, days: { [localDay(yesterday)]: repriced.billDays.days[day] } };
+  rejectRecovery(repriced, { billDays: shifted, ledgers: repriced.ledgers }, 'the same costs must not be added on a second day');
+  const prior = step(blank, usage('a', priced.ledgers.a.seen, { day: localDay(yesterday), at: yesterday.getTime() })).doc;
+  const current = step(blank, usage('a', { miss: 3000000, hit: 0, out: 0 })).doc;
+  const noPrice = step(current, usage('a', current.ledgers.a.seen, { model: 'unknown', prices: { CNY: null, USD: null } })).doc;
+  const recoverFrom = ({ billDays, ledgers }) => ({ ...recover, billDays, ledgers });
+  rejectRecovery(prior, recoverFrom(noPrice), 'an unpriced model cannot justify counting the same usage on two days');
+  rejectRecovery(noPrice, recoverFrom(prior), 'the disk ledger can also be unpriced');
+  rejectRecovery(prior, { billDays: current.billDays, ledgers: {} }, 'a missing ledger does not disprove overlap');
+  assert.equal(step(prior, { type: 'import', origin: recover.origin, reconcile: true, billDays: current.billDays }).result, null);
+  assert.deepEqual(step(noPrice, recoverFrom(noPrice)).doc.runDays, ran.doc.runDays, 'identical unpriced history allows recovery');
+  const increment = step(prior, usage('a', current.ledgers.a.seen)).doc;
+  assert.deepEqual(step(prior, recoverFrom(increment)).doc.billDays, increment.billDays, 'retain new spending after a shared day');
+  assert.deepEqual(step(prior, recoverFrom({ ...increment, ledgers: noPrice.ledgers })).doc.billDays, increment.billDays);
+  // A large day can include IDs that also exist on Object.prototype.
+  const ids = ['__proto__', 'constructor', ...Array.from({ length: 4000 }, (_, i) => 's' + i)];
+  const bulk = (cost) => ({ ...blank.billDays, days: { [day]: {
+    sessions: Object.fromEntries(ids.map((id) => [id, cost])),
+    models: { ['__proto__']: { ...usage().seen, cost: ids.length * cost } },
+  } } });
+  const batch = (billDays) => ({ ...recover, billDays, ledgers: {} });
+  const small = step(blank, batch(bulk(1))).doc, large = bulk(2);
+  assert.deepEqual(small.billDays, bulk(1));
+  const expanded = step(small, batch(large)).doc;
+  assert.deepEqual(expanded.billDays, large);
+  assert.deepEqual(step(expanded, batch(small.billDays)).doc.billDays, large);
+  assert.deepEqual(small.billDays, bulk(1), 'merging cost maps leaves the inputs untouched');
+  // Model and session totals agree, but per-bucket maxima lose an hour or a tariff subtotal.
+  for (const timing of [{}, { peak: false }, { hour: (hour + 1) % 24 }]) {
+    const branch = step(blank, usage('b', undefined, { model: 'deepseek-pro', ...timing })).doc;
+    rejectRecovery(first.doc, { billDays: branch.billDays, ledgers: branch.ledgers }, 'complete timing must still cover all costs');
+  }
+  const legacy = structuredClone(second.doc.billDays);
+  for (const key of ['hours', 'peak', 'offPeak']) delete legacy.days[day][key];
+  assert.deepEqual(step(blank, { ...recover, billDays: legacy }).doc.billDays, legacy, 'old rows have no timing');
+  const oldDayLog = { ...blank, billDays: legacy, ledgers: second.doc.ledgers };
+  const partial = step(oldDayLog, usage('b', undefined, { model: 'flash' })).doc;
+  const fork = step(oldDayLog, usage('c', undefined, { model: 'pro' })).doc;
+  assert.deepEqual(step(oldDayLog, { ...recover, billDays: partial.billDays }).doc.billDays, partial.billDays);
+  rejectRecovery(partial, { billDays: fork.billDays, ledgers: fork.ledgers }, 'do not count a shared legacy gap twice');
+  for (const age of [1000, 70 * 86400000]) {
+    const stale = { ...second.doc.ledgers.a, at: now - age };
+    const restored = step(reset.doc, { ...recover, ledgers: { a: stale, b: first.doc.ledgers.a } });
+    assert.deepEqual(restored.doc.ledgers.a, reset.doc.ledgers.a, 'old counters must not undo a reset');
+    assert.deepEqual(restored.doc.ledgers.b, first.doc.ledgers.a);
+  }
+  const recent = { ...reset.doc.ledgers.a, at: now + 1 };
+  assert.deepEqual(step(merged, { ...recover, ledgers: { a: recent } }).doc.ledgers.a, recent);
+  const offline = step(first.doc, usage('a', recent.seen, { at: recent.at })).doc;
+  const recovered = step(merged, { ...recover, billDays: offline.billDays, ledgers: offline.ledgers }).doc;
+  assert.deepEqual(recovered.ledgers.a, recent, 'take the newer counters without reducing cumulative cost');
+  const nextUsage = step(recovered, usage('a', { ...recent.seen, miss: 1000001 }, { at: now + 2 }));
+  assert.equal(nextUsage.result.added, rates.miss);
+  assert.equal(nextUsage.result.ledger.cost, recent.cost + rates.miss);
+  assert.equal(nextUsage.doc.billDays.days[day].sessions.a, nextUsage.result.ledger.cost);
+  const undated = { ...second.doc.ledgers.a };
+  delete undated.at;
+  assert.deepEqual(step(first.doc, { ...recover, ledgers: { a: undated } }).doc.ledgers.a, undated);
+  const growing = step(ran.doc, { ...run, sessionId: 'b', ms: 4000 }).doc;
+  const restoredRuns = step(merged, { ...recover, runDays: growing.runDays }).doc;
+  assert.deepEqual(restoredRuns.runDays, growing.runDays);
+  assert.deepEqual(step(restoredRuns, recover).doc.runDays, growing.runDays);
+  for (const row of [{ runs: 2, ms: 2500, longest: 1300 }, { runs: 3, ms: 5000, longest: 2000 }]) {
+    rejectRecovery(ran.doc, { runDays: { v: 1, days: { [day]: row } } }, 'divergent run statistics must reject the entire import');
+  }
   const moreRuns = step(merged, { type: 'import', origin: 'runs-max', runDays: { v: 1, days: { [day]: { runs: 3, ms: 5000, longest: 2000 } } } }).doc;
   assert.deepEqual(moreRuns.runDays.days[day], { runs: 3, ms: 5000, longest: 3200 });
   const mixedHours = structuredClone(first.doc.billDays); mixedHours.days[day].hours[(hour + 1) % 24] = 10;
@@ -864,19 +959,48 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const boundary = new Date(now); boundary.setDate(boundary.getDate() - 61);
   stale.runDays.days[localDay(boundary)] = ran.doc.runDays.days[day];
   assert.ok(pruneRecords(stale, now).runDays.days[localDay(boundary)]);
+  const usdAt = (date) => ({ ...usd.doc.billDays, days: { [date]: usd.doc.billDays.days[day] } });
+  const expiredUsd = usdAt(oldDay);
+  const restoredRun = step(first.doc, { ...recover, billDays: expiredUsd, ledgers: {} });
+  assert.deepEqual(restoredRun.doc.runDays, ran.doc.runDays, 'expired browser currency cannot block a new run');
+  assert.deepEqual(restoredRun.doc.billDays, first.doc.billDays);
+  const expiredDisk = step({ ...blank, billDays: expiredUsd }, recover);
+  assert.deepEqual(expiredDisk.doc.billDays, recover.billDays, 'ignore expired currency on disk before merging');
+  // An unchanged usage refresh can keep the ledger active after all its days expired.
+  const foreign = step(blank, usage('a', undefined, { currency: 'USD', at: now + 1 })).doc;
+  const oldUsd = { ...foreign.billDays, days: { [oldDay]: foreign.billDays.days[day] } };
+  const refreshed = { ...recover, billDays: oldUsd, ledgers: foreign.ledgers };
+  rejectRecovery(first.doc, refreshed, 'expired billing days cannot hide a live ledger currency conflict');
+  assert.equal(step(first.doc, { ...refreshed, reconcile: false }).result, null, 'also protect the first import');
+  rejectRecovery(first.doc, { ...refreshed, ledgers: { a: { ...undated, currency: 'USD' } } }, 'v1 ledgers can be undated');
+  const inactive = { a: { ...foreign.ledgers.a, at: now - 63 * 86400000 } };
+  rejectRecovery({ ...foreign, ledgers: inactive }, { ...recover, billDays: blank.billDays }, 'a retained disk day keeps its ledger');
+  rejectRecovery({ ...blank, ledgers: first.doc.ledgers }, { ...recover, billDays: foreign.billDays, ledgers: inactive },
+    'a retained browser day keeps its ledger');
+  for (const ledgers of [inactive, first.doc.ledgers]) {
+    const restored = step(first.doc, { ...refreshed, ledgers }).doc;
+    assert.deepEqual(restored.runDays, ran.doc.runDays, 'inactive or compatible ledgers allow run recovery');
+    assert.deepEqual(restored.ledgers, first.doc.ledgers);
+  }
+  const inactiveDisk = step({ ...blank, billDays: oldUsd, ledgers: inactive }, recover);
+  assert.deepEqual(inactiveDisk.doc.ledgers, recover.ledgers, 'the incoming day cannot revive an expired disk ledger');
+  rejectRecovery(first.doc, { billDays: usdAt(localDay(boundary)) }, 'the oldest retained day still enforces currency');
+  const expiredRuns = (ms) => ({ v: 1, days: { [oldDay]: { runs: 1, ms, longest: ms } } });
+  const withExpiredRun = { ...ran.doc.runDays, days: { ...expiredRuns(3000).days, ...ran.doc.runDays.days } };
+  assert.deepEqual(step({ ...blank, runDays: expiredRuns(4000) }, { ...recover, runDays: withExpiredRun }).doc.runDays, ran.doc.runDays);
 
   const base = mkdtempSync(join(tmpdir(), 'rhine-records-')), root = join(base, 'sessions'), folder = join(base, 'rhine-splash'), file = join(folder, 'records.json');
-  const host = (sessionRoot = root, rejection) => {
+  const host = (sessionRoot = root, rejection, connection) => {
     let handler;
     const disposers = [], warnings = [];
     const register = registerStore({ get: (key) => key === 'sessionPersistence' ? (sessionRoot ? { root: sessionRoot } : undefined)
-      : key === 'connection' && rejection ? { requestRejection: () => rejection } : undefined }, { warn: (...args) => warnings.push(args) });
+      : key === 'connection' && rejection ? { requestRejection: () => rejection } : connection }, { warn: (...args) => warnings.push(args) });
     register({ effect: (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') disposers.push(cleanup); },
       webServer: { register: (route) => { assert.equal(route.path, '/rhine-splash/records'); handler = route.handler; return () => {}; } } });
-    const request = async (ops, { headers = { 'x-rhine-splash': '1' }, url = '/rhine-splash/records', raw, method = ops === undefined ? 'GET' : 'POST' } = {}) => {
+    const request = async (ops, { headers = { 'x-rhine-splash': '1' }, url = '/rhine-splash/records', raw, peer, method = ops === undefined ? 'GET' : 'POST' } = {}) => {
       const req = Object.assign(new EventEmitter(), { method, url, headers, socket: { remoteAddress: '127.0.0.1' }, resume() {} });
       const res = { headers: {}, setHeader(key, value) { this.headers[key] = value; }, end(value) { this.body = value; } };
-      const pending = handler(req, res);
+      const pending = handler(req, res, peer);
       if (method === 'POST') { req.emit('data', Buffer.from(raw ?? JSON.stringify({ ops }))); req.emit('end'); }
       await pending;
       return { code: res.statusCode, value: res.body ? JSON.parse(res.body) : undefined };
@@ -889,6 +1013,12 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal((await a.request(undefined, { headers: {} })).code, 403);
     const auth = host(root, 401); hosts.push(auth);
     assert.equal((await auth.request()).code, 401);
+    const modern = host(root, undefined, {}); hosts.push(modern);
+    const owner = { peer: { principal: { kind: 'owner' } } };
+    assert.equal((await modern.request()).code, 403);
+    assert.equal((await modern.request([usage()], { peer: { principal: { kind: 'guest' } } })).code, 403);
+    assert.equal((await modern.request(undefined, owner)).value.status, 'ready');
+    assert.equal((await modern.request([], owner)).value.status, 'ready');
     assert.equal((await a.request(undefined, { method: 'PUT' })).code, 405);
     assert.equal((await a.request()).value.status, 'ready');
     assert.deepEqual((await a.request(undefined, { url: '/rhine-splash/records?rev=0' })).value, { status: 'ready', rev: 0, unchanged: true });
@@ -896,6 +1026,29 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal((await a.request([], { raw: 'x'.repeat(512 * 1024 + 1) })).code, 413);
     assert.equal((await a.request([], { raw: '{' })).code, 400);
     assert.deepEqual((await a.request([{}, { ...usage(), hour: -1 }])).value.results, [null, null]);
+
+    // Keep the entire recovery snapshot in one request and one file commit.
+    const snapshots = host(join(base, 'snapshot', 'sessions')); hosts.push(snapshots);
+    const snapshotPath = join(base, 'snapshot', 'rhine-splash', 'records.json');
+    const headers = { 'x-rhine-splash': '1', 'x-rhine-import': '1' };
+    const snapshot = { ...recover, billDays: bulk(1), ledgers: Object.fromEntries(ids.map((id) => [id, first.doc.ledgers.a])) };
+    assert.ok(Buffer.byteLength(JSON.stringify({ ops: [snapshot] })) > 512 * 1024);
+    assert.equal((await snapshots.request([snapshot])).code, 413);
+    assert.equal((await snapshots.request([run], { headers })).code, 400);
+    assert.equal((await snapshots.request([snapshot, run], { headers })).code, 400);
+    assert.equal((await snapshots.request([], { headers, raw: 'x'.repeat(16 * 1024 * 1024 + 1) })).code, 413);
+    assert.equal(existsSync(snapshotPath), false);
+    const accepted = await snapshots.request([snapshot], { headers });
+    assert.deepEqual(accepted.value.results, [{ applied: true }]);
+    const savedSnapshot = readFileSync(snapshotPath, 'utf8'), savedRecords = JSON.parse(savedSnapshot);
+    assert.equal(savedRecords.rev, accepted.value.rev);
+    assert.deepEqual(savedRecords.ledgers, snapshot.ledgers);
+    assert.deepEqual(savedRecords.billDays, snapshot.billDays);
+    assert.deepEqual(savedRecords.runDays, snapshot.runDays);
+    const clash = { ...snapshot, billDays: bulk(2), runDays: step(blank, { ...run, ms: run.ms + 500 }).doc.runDays };
+    assert.deepEqual((await snapshots.request([clash], { headers })).value.results, [null]);
+    assert.ok(readFileSync(snapshotPath, 'utf8') === savedSnapshot, 'conflicting runs must also reject the large billing update');
+
     await a.request([usage(), higher]);
     await b.request([usage(), higher, usage('b')]);
     await a.flush(); await b.flush();
@@ -912,10 +1065,18 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.equal(existsSync(join(folder, 'records.lock')), false);
     await b.request([{ ...run, endedAt: now + 500 }]); await b.flush();
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).runDays.days[day].runs, 1);
+    assert.equal((await a.request()).value.doc.runEnds.a, now);
     await a.request([usage('concurrent-a')]); await b.request([usage('concurrent-b')]);
     await Promise.all([a.flush(), b.flush()]);
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['concurrent-a']);
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['concurrent-b']);
+    // Startup callbacks can share a millisecond. Preserve their order on disk.
+    const rapid = (miss) => usage('rapid', { miss, hit: 0, out: 0 });
+    const sequence = await a.request([rapid(2000000), rapid(1000000), rapid(1500000)]);
+    await a.flush();
+    const persisted = JSON.parse(readFileSync(file, 'utf8')).ledgers.rapid;
+    assert.equal(persisted.cost, 5, 'the 0.5M after a reset is billable');
+    assert.deepEqual(persisted, sequence.value.results.at(-1).ledger);
     await a.request([usage('lock-retry')]);
     writeFileSync(join(folder, 'records.lock'), 'held');
     const beforeBusy = readFileSync(file, 'utf8');
@@ -927,6 +1088,65 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers['lock-retry']);
     await a.request([usage('dispose')]); await a.dispose();
     assert.ok(JSON.parse(readFileSync(file, 'utf8')).ledgers.dispose, 'dispose flushes queued operations');
+    const recovery = host(join(base, 'recovery', 'sessions')); hosts.push(recovery);
+    const restored = join(base, 'recovery', 'rhine-splash', 'records.json');
+    const savedBefore = { ...imported, billDays: first.doc.billDays, ledgers: first.doc.ledgers };
+    await recovery.request([savedBefore]);
+    await recovery.flush();
+    const retryImport = { ...imported, reconcile: true };
+    const sync = await recovery.request([retryImport]);
+    assert.equal(sync.value.status, 'ready');
+    const onDisk = JSON.parse(readFileSync(restored, 'utf8'));
+    assert.deepEqual(onDisk.billDays, second.doc.billDays, 'recovery is durable when acknowledged');
+    assert.deepEqual(onDisk.ledgers, second.doc.ledgers);
+    await recovery.request([retryImport]);
+    assert.deepEqual(JSON.parse(readFileSync(restored, 'utf8')).billDays, onDisk.billDays);
+
+    // This host's pending write hides the other host's run until the locked replay.
+    const sharedRoot = join(base, 'atomic', 'sessions'), sharedFolder = join(base, 'atomic', 'rhine-splash');
+    const importer = host(sharedRoot), writer = host(sharedRoot); hosts.push(importer, writer);
+    const importRun = { type: 'import', origin: 'offline', reconcile: true, runDays: ran.doc.runDays };
+    await importer.request([usage('pending')]);
+    await writer.request([{ ...run, ms: 4500 }]); await writer.flush();
+    const mixed = await importer.request([usage('mixed'), importRun]);
+    assert.equal(mixed.value.results[1], null, 'return the conflict with the latest file');
+    const committed = JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8'));
+    assert.equal(mixed.value.rev, committed.rev);
+    assert.equal(committed.imported.offline, undefined);
+    assert.equal(committed.runDays.days[day].ms, 4500);
+    assert.ok(committed.ledgers.pending);
+    assert.deepEqual(committed.ledgers.mixed, mixed.value.results[0].ledger);
+
+    // Retrying a mixed POST must not replay already persisted usage as a reset.
+    const repeated = [{ type: 'import', origin: 'repeat', reconcile: true }, rapid(1000000), rapid(2000000)];
+    const recorded = await importer.request(repeated);
+    assert.equal(recorded.value.results[2].ledger.cost, 4);
+    const duplicate = await importer.request(repeated);
+    assert.deepEqual(duplicate.value.results.slice(1).map((row) => row.added), [0, 0]);
+    assert.deepEqual(duplicate.value.results[1].ledger, recorded.value.results[2].ledger);
+    assert.equal(JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8')).ledgers.rapid.cost, 4);
+
+    // A failed import must not leak into GET or a later ordinary flush.
+    const pendingImport = { type: 'import', origin: 'pending', reconcile: true, alerts };
+    const busy = join(sharedFolder, 'records.lock'), blocked = join(sharedFolder, 'records.json.tmp');
+    await importer.request([usage('before-busy')]);
+    writeFileSync(busy, 'held');
+    assert.equal((await importer.request([pendingImport])).value.status, 'failed');
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    rmSync(busy);
+    await importer.flush();
+    const retried = JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8'));
+    assert.ok(retried.ledgers['before-busy'], 'retry the acknowledged ordinary write');
+    assert.deepEqual(retried.alerts, committed.alerts, 'do not retry the rejected import');
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    makeDir(blocked);
+    assert.equal((await importer.request([pendingImport])).value.status, 'failed');
+    rmSync(blocked, { recursive: true });
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    assert.equal((await importer.request([pendingImport])).value.results[0].applied, true);
+    assert.deepEqual((await importer.request()).value.doc.alerts, alerts);
+    assert.deepEqual(JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8')).alerts, alerts);
+
     const unavailable = host(null); hosts.push(unavailable);
     assert.deepEqual((await unavailable.request()).value, { status: 'unavailable' });
     assert.deepEqual((await unavailable.request([run])).value, { status: 'unavailable' });
