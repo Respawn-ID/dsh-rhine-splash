@@ -865,6 +865,18 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const yesterday = new Date(now); yesterday.setDate(yesterday.getDate() - 1);
   const shifted = { ...repriced.billDays, days: { [localDay(yesterday)]: repriced.billDays.days[day] } };
   rejectRecovery(repriced, { billDays: shifted, ledgers: repriced.ledgers }, 'the same costs must not be added on a second day');
+  const prior = step(blank, usage('a', priced.ledgers.a.seen, { day: localDay(yesterday), at: yesterday.getTime() })).doc;
+  const current = step(blank, usage('a', { miss: 3000000, hit: 0, out: 0 })).doc;
+  const noPrice = step(current, usage('a', current.ledgers.a.seen, { model: 'unknown', prices: { CNY: null, USD: null } })).doc;
+  const recoverFrom = ({ billDays, ledgers }) => ({ ...recover, billDays, ledgers });
+  rejectRecovery(prior, recoverFrom(noPrice), 'an unpriced model cannot justify counting the same usage on two days');
+  rejectRecovery(noPrice, recoverFrom(prior), 'the disk ledger can also be unpriced');
+  rejectRecovery(prior, { billDays: current.billDays, ledgers: {} }, 'a missing ledger does not disprove overlap');
+  assert.equal(step(prior, { type: 'import', origin: recover.origin, reconcile: true, billDays: current.billDays }).result, null);
+  assert.deepEqual(step(noPrice, recoverFrom(noPrice)).doc.runDays, ran.doc.runDays, 'identical unpriced history allows recovery');
+  const increment = step(prior, usage('a', current.ledgers.a.seen)).doc;
+  assert.deepEqual(step(prior, recoverFrom(increment)).doc.billDays, increment.billDays, 'retain new spending after a shared day');
+  assert.deepEqual(step(prior, recoverFrom({ ...increment, ledgers: noPrice.ledgers })).doc.billDays, increment.billDays);
   // A large day can include IDs that also exist on Object.prototype.
   const ids = ['__proto__', 'constructor', ...Array.from({ length: 4000 }, (_, i) => 's' + i)];
   const bulk = (cost) => ({ ...blank.billDays, days: { [day]: {
@@ -939,6 +951,17 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const boundary = new Date(now); boundary.setDate(boundary.getDate() - 61);
   stale.runDays.days[localDay(boundary)] = ran.doc.runDays.days[day];
   assert.ok(pruneRecords(stale, now).runDays.days[localDay(boundary)]);
+  const usdAt = (date) => ({ ...usd.doc.billDays, days: { [date]: usd.doc.billDays.days[day] } });
+  const expiredUsd = usdAt(oldDay);
+  const restoredRun = step(first.doc, { ...recover, billDays: expiredUsd, ledgers: {} });
+  assert.deepEqual(restoredRun.doc.runDays, ran.doc.runDays, 'expired browser currency cannot block a new run');
+  assert.deepEqual(restoredRun.doc.billDays, first.doc.billDays);
+  const expiredDisk = step({ ...blank, billDays: expiredUsd }, recover);
+  assert.deepEqual(expiredDisk.doc.billDays, recover.billDays, 'ignore expired currency on disk before merging');
+  rejectRecovery(first.doc, { billDays: usdAt(localDay(boundary)) }, 'the oldest retained day still enforces currency');
+  const expiredRuns = (ms) => ({ v: 1, days: { [oldDay]: { runs: 1, ms, longest: ms } } });
+  const withExpiredRun = { ...ran.doc.runDays, days: { ...expiredRuns(3000).days, ...ran.doc.runDays.days } };
+  assert.deepEqual(step({ ...blank, runDays: expiredRuns(4000) }, { ...recover, runDays: withExpiredRun }).doc.runDays, ran.doc.runDays);
 
   const base = mkdtempSync(join(tmpdir(), 'rhine-records-')), root = join(base, 'sessions'), folder = join(base, 'rhine-splash'), file = join(folder, 'records.json');
   const host = (sessionRoot = root, rejection, connection) => {
@@ -1028,6 +1051,43 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
     assert.deepEqual(onDisk.ledgers, second.doc.ledgers);
     await recovery.request([retryImport]);
     assert.deepEqual(JSON.parse(readFileSync(restored, 'utf8')).billDays, onDisk.billDays);
+
+    // This host's pending write hides the other host's run until the locked replay.
+    const sharedRoot = join(base, 'atomic', 'sessions'), sharedFolder = join(base, 'atomic', 'rhine-splash');
+    const importer = host(sharedRoot), writer = host(sharedRoot); hosts.push(importer, writer);
+    const importRun = { type: 'import', origin: 'offline', reconcile: true, runDays: ran.doc.runDays };
+    await importer.request([usage('pending')]);
+    await writer.request([{ ...run, ms: 4500 }]); await writer.flush();
+    const mixed = await importer.request([usage('mixed'), importRun]);
+    assert.equal(mixed.value.results[1], null, 'return the conflict with the latest file');
+    const committed = JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8'));
+    assert.equal(mixed.value.rev, committed.rev);
+    assert.equal(committed.imported.offline, undefined);
+    assert.equal(committed.runDays.days[day].ms, 4500);
+    assert.ok(committed.ledgers.pending);
+    assert.deepEqual(committed.ledgers.mixed, mixed.value.results[0].ledger);
+
+    // A failed import must not leak into GET or a later ordinary flush.
+    const pendingImport = { type: 'import', origin: 'pending', reconcile: true, alerts };
+    const busy = join(sharedFolder, 'records.lock'), blocked = join(sharedFolder, 'records.json.tmp');
+    await importer.request([usage('before-busy')]);
+    writeFileSync(busy, 'held');
+    assert.equal((await importer.request([pendingImport])).value.status, 'failed');
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    rmSync(busy);
+    await importer.flush();
+    const retried = JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8'));
+    assert.ok(retried.ledgers['before-busy'], 'retry the acknowledged ordinary write');
+    assert.deepEqual(retried.alerts, committed.alerts, 'do not retry the rejected import');
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    makeDir(blocked);
+    assert.equal((await importer.request([pendingImport])).value.status, 'failed');
+    rmSync(blocked, { recursive: true });
+    assert.deepEqual((await importer.request()).value.doc.alerts, committed.alerts);
+    assert.equal((await importer.request([pendingImport])).value.results[0].applied, true);
+    assert.deepEqual((await importer.request()).value.doc.alerts, alerts);
+    assert.deepEqual(JSON.parse(readFileSync(join(sharedFolder, 'records.json'), 'utf8')).alerts, alerts);
+
     const unavailable = host(null); hosts.push(unavailable);
     assert.deepEqual((await unavailable.request()).value, { status: 'unavailable' });
     assert.deepEqual((await unavailable.request([run])).value, { status: 'unavailable' });

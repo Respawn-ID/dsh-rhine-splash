@@ -2845,7 +2845,7 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
 
 // A slow poll cannot roll back a write that completed while it was in flight.
 {
-  let doc = emptyRecords(), slow = false, release;
+  let doc = emptyRecords(), slow = false, release, signal;
   const fetcher = async (url, init) => {
     if (!url.startsWith('/rhine-splash/records')) return { ok: true, json: async () => ({ status: 'no-key' }) };
     if (init.method === 'POST') {
@@ -2855,6 +2855,7 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
     const value = { status: 'ready', rev: doc.rev, file: '/test', doc: structuredClone(doc) };
     if (slow) {
       slow = false;
+      signal = init.signal;
       const online = await new Promise((resolve) => { release = resolve; });
       if (online === false) throw new Error('offline');
     }
@@ -2916,11 +2917,17 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
         }
       });
     }
+    const config = { budgetDaily: 3, notifyToast: false, notifySound: false };
+    const changeLimit = (configStore, budgetDaily) => {
+      const current = configStore.getSnapshot();
+      configStore.emit({ ...current, value: { ...current.value, budgetDaily } });
+    };
     // A confirmed loading prefix is not a reset, even on browser fallback.
     for (const online of [true, false]) {
       doc = structuredClone(shared);
       slow = true;
-      await scenario({ stored: storedFor(shared), fetcher }, async ({ internals: i, services, advance }) => {
+      await scenario({ stored: storedFor(shared), fetcher, config }, async ({ internals: i, services, notifications, advance }) => {
+        document.hasFocus = () => false;
         load(services, 0);
         usage(services).emit({ uncachedInputTokens: 1000000 });
         usage(services).emit({ uncachedInputTokens: 2000000 });
@@ -2928,6 +2935,8 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
         assert.equal(i.readLedger('a').cost, 4);
         assert.deepEqual(i.readDayLog(), shared.billDays);
         assert.deepEqual(doc.billDays, shared.billDays);
+        assert.equal(notifications.length, 0, 'a discarded loading prefix cannot trigger a budget alert');
+        assert.deepEqual(doc.alerts.budget?.daily ?? [], []);
       });
     }
     // The projection already matched the 2M baseline before dropping to 1M.
@@ -2990,13 +2999,11 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
     // Lowering the budget while the GET is pending must not retroactively trigger it.
     doc = structuredClone(shared);
     slow = true;
-    const config = { budgetDaily: 10, notifyToast: false, notifySound: false };
-    await scenario({ stored: storedFor(shared), fetcher, config }, async ({ services, configStore, notifications, advance }) => {
+    await scenario({ stored: storedFor(shared), fetcher, config: { ...config, budgetDaily: 10 } }, async ({ services, configStore, notifications, advance }) => {
       document.hasFocus = () => false;
       load(services, 2000000);
       usage(services).emit({ uncachedInputTokens: 4000000 });
-      const current = configStore.getSnapshot();
-      configStore.emit({ ...current, value: { ...current.value, budgetDaily: 3 } });
+      changeLimit(configStore, 3);
       release(); await settleRecords(); advance(500); await settleRecords();
       assert.equal(doc.billDays.days[today].sessions.a, 4);
       assert.equal(notifications.length, 0, 'budget edits must not replay earlier spending');
@@ -3006,6 +3013,96 @@ console.log("Host/browser accounting parity tests passed (identical cumulative u
       assert.equal(notifications.length, 1, 'new spending uses the lower budget');
       assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
     });
+    // A spends 1 under a daily limit of 3. B then spends 3 under a limit of 10.
+    doc = structuredClone(shared);
+    slow = true;
+    await scenario({ stored: storedFor(shared), fetcher, config }, async ({ services, configStore, notifications, advance }) => {
+      document.hasFocus = () => false;
+      const a = services.sessions.binding('a'), b = store({ uncachedInputTokens: 0 });
+      const other = { session: { projections: { faceOf: () => b } } };
+      services.sessions.binding = (id) => id === 'a' ? a : other;
+      load(services, 2000000);
+      services.sessions.list.emit({ phase: 'ready', byId: { a: { id: 'a' }, b: { id: 'b' } } });
+      usage(services).emit({ uncachedInputTokens: 2500000 });
+      changeLimit(configStore, 10);
+      b.emit({ uncachedInputTokens: 1500000 });
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.deepEqual(doc.billDays.days[today].sessions, { a: 1, b: 3 });
+      assert.equal(notifications.length, 0, "B's later spending must not be checked against A's earlier limit");
+      assert.deepEqual(doc.alerts.budget?.daily ?? [], []);
+    });
+    // A later increment in the same session must not erase a real crossing.
+    doc = structuredClone(shared);
+    slow = true;
+    await scenario({ stored: storedFor(shared), fetcher, config }, async ({ services, configStore, notifications, advance }) => {
+      document.hasFocus = () => false;
+      load(services, 2000000);
+      usage(services).emit({ uncachedInputTokens: 4000000 });
+      changeLimit(configStore, 10);
+      usage(services).emit({ uncachedInputTokens: 4500000 });
+      assert.equal(notifications.length, 0, 'wait for the reconciled baseline');
+      release(); await settleRecords(); advance(500); await settleRecords();
+      assert.equal(doc.billDays.days[today].sessions.a, 5);
+      assert.equal(notifications.length, 1, 'the first increment already crossed the old limit');
+      assert.deepEqual(doc.alerts.budget.daily, [80, 100]);
+    });
+    // A stalled first read must release pending alerts. Ignore any late response.
+    for (const stop of ['timeout', 'dispose']) {
+      doc = structuredClone(shared);
+      slow = true;
+      await scenario({ stored: storedFor(shared), fetcher, config }, async ({ internals: i, services, notifications, advance, dispose, memory }) => {
+        document.hasFocus = () => false;
+        load(services, 2000000);
+        usage(services).emit({ uncachedInputTokens: 4000000 });
+        await settleRecords();
+        assert.equal(notifications.length, 0);
+        if (stop === 'dispose') dispose();
+        else advance(10001);
+        await settleRecords();
+        assert.equal(signal?.aborted, true, stop);
+        assert.equal(notifications.length, stop === 'dispose' ? 0 : 1, stop);
+        if (stop === 'timeout') {
+          assert.deepEqual(JSON.parse(memory.get('rhine-splash:budget-alerts')).daily, [80, 100]);
+          usage(services).emit({ uncachedInputTokens: 4500000 });
+        }
+        release(); await settleRecords(); advance(500); await settleRecords();
+        assert.equal(i.records.getSnapshot().mode, 'browser');
+        assert.equal(i.readDayLog().days[today].sessions.a, stop === 'dispose' ? 4 : 5);
+        assert.equal(notifications.length, stop === 'dispose' ? 0 : 1);
+        assert.deepEqual(doc, shared);
+      });
+    }
+    // The same deadline covers import and read-back. Browser storage already
+    // mirrors the live usage, so it must not become the replay baseline.
+    for (const stall of ['import', 'read-back']) {
+      doc = emptyRecords();
+      let reads = 0, pending;
+      const blocked = async (url, init) => {
+        if (url.startsWith('/rhine-splash/records')) {
+          const phase = init.method === 'POST' ? 'import' : ++reads === 1 ? 'read' : 'read-back';
+          if (phase === 'read') await new Promise((resolve) => { release = resolve; });
+          if (phase === stall) {
+            pending = init.signal;
+            return { ok: true, json: () => new Promise(() => {}) };
+          }
+        }
+        return fetcher(url, init);
+      };
+      await scenario({ fetcher: blocked, config }, async ({ internals: i, services, notifications, memory, advance }) => {
+        document.hasFocus = () => false;
+        load(services, 0);
+        usage(services).emit({ uncachedInputTokens: 2000000 });
+        advance(7000); release(); await settleRecords();
+        assert.equal(pending?.aborted, false);
+        advance(3001); await settleRecords();
+        assert.equal(pending.aborted, true);
+        assert.equal(i.records.getSnapshot().mode, 'browser');
+        assert.equal(memory.get('rhine-splash:records-imported'), undefined);
+        assert.equal(i.readLedger('a').cost, 4);
+        assert.equal(i.readDayLog().days[today].sessions.a, 4);
+        assert.equal(notifications.length, 1);
+      });
+    }
     // The file has more runs, but neither of its 1 s and 3 s runs is the browser's 2 s run.
     doc = structuredClone(shared);
     doc.runDays.days[today] = { runs: 2, ms: 4000, longest: 3000 };
