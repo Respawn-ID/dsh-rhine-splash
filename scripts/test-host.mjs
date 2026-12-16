@@ -847,6 +847,26 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   const conflict = step(merged, { ...recover, billDays: divergent.billDays, ledgers: divergent.ledgers });
   assert.equal(conflict.result, null, 'two sessions sharing a model cannot be merged when the totals disagree');
   assert.equal(conflict.doc, merged);
+  const rejectRecovery = (source, changes, reason) => {
+    const before = structuredClone(source);
+    const rejected = step(source, { ...recover, ...changes });
+    assert.equal(rejected.result, null, reason);
+    assert.equal(rejected.doc, source);
+    assert.deepEqual(source, before);
+  };
+  // Model and session totals agree, but per-bucket maxima lose an hour or a tariff subtotal.
+  for (const timing of [{}, { peak: false }, { hour: (hour + 1) % 24 }]) {
+    const branch = step(blank, usage('b', undefined, { model: 'deepseek-pro', ...timing })).doc;
+    rejectRecovery(first.doc, { billDays: branch.billDays, ledgers: branch.ledgers }, 'complete timing must still cover all costs');
+  }
+  const legacy = structuredClone(second.doc.billDays);
+  for (const key of ['hours', 'peak', 'offPeak']) delete legacy.days[day][key];
+  assert.deepEqual(step(blank, { ...recover, billDays: legacy }).doc.billDays, legacy, 'old rows have no timing');
+  const oldDayLog = { ...blank, billDays: legacy, ledgers: second.doc.ledgers };
+  const partial = step(oldDayLog, usage('b', undefined, { model: 'flash' })).doc;
+  const fork = step(oldDayLog, usage('c', undefined, { model: 'pro' })).doc;
+  assert.deepEqual(step(oldDayLog, { ...recover, billDays: partial.billDays }).doc.billDays, partial.billDays);
+  rejectRecovery(partial, { billDays: fork.billDays, ledgers: fork.ledgers }, 'do not count a shared legacy gap twice');
   for (const age of [1000, 70 * 86400000]) {
     const stale = { ...second.doc.ledgers.a, at: now - age };
     const restored = step(reset.doc, { ...recover, ledgers: { a: stale, b: first.doc.ledgers.a } });
@@ -855,9 +875,23 @@ console.log('Host tests passed (weeklyReport default/validation, update route/ca
   }
   const recent = { ...reset.doc.ledgers.a, at: now + 1 };
   assert.deepEqual(step(merged, { ...recover, ledgers: { a: recent } }).doc.ledgers.a, recent);
+  const offline = step(first.doc, usage('a', recent.seen, { at: recent.at })).doc;
+  const recovered = step(merged, { ...recover, billDays: offline.billDays, ledgers: offline.ledgers }).doc;
+  assert.deepEqual(recovered.ledgers.a, recent, 'take the newer counters without reducing cumulative cost');
+  const nextUsage = step(recovered, usage('a', { ...recent.seen, miss: 1000001 }, { at: now + 2 }));
+  assert.equal(nextUsage.result.added, rates.miss);
+  assert.equal(nextUsage.result.ledger.cost, recent.cost + rates.miss);
+  assert.equal(nextUsage.doc.billDays.days[day].sessions.a, nextUsage.result.ledger.cost);
   const undated = { ...second.doc.ledgers.a };
   delete undated.at;
   assert.deepEqual(step(first.doc, { ...recover, ledgers: { a: undated } }).doc.ledgers.a, undated);
+  const growing = step(ran.doc, { ...run, sessionId: 'b', ms: 4000 }).doc;
+  const restoredRuns = step(merged, { ...recover, runDays: growing.runDays }).doc;
+  assert.deepEqual(restoredRuns.runDays, growing.runDays);
+  assert.deepEqual(step(restoredRuns, recover).doc.runDays, growing.runDays);
+  for (const row of [{ runs: 2, ms: 2500, longest: 1300 }, { runs: 3, ms: 5000, longest: 2000 }]) {
+    rejectRecovery(ran.doc, { runDays: { v: 1, days: { [day]: row } } }, 'divergent run statistics must reject the entire import');
+  }
   const moreRuns = step(merged, { type: 'import', origin: 'runs-max', runDays: { v: 1, days: { [day]: { runs: 3, ms: 5000, longest: 2000 } } } }).doc;
   assert.deepEqual(moreRuns.runDays.days[day], { runs: 3, ms: 5000, longest: 3200 });
   const mixedHours = structuredClone(first.doc.billDays); mixedHours.days[day].hours[(hour + 1) % 24] = 10;
