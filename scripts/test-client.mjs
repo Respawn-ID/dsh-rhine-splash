@@ -157,7 +157,12 @@ async function scenario({ config = {}, change = noop, apply = true, stored = {},
   const ctx = {
     ...services,
     effect(fn) { const disposer = fn(); if (typeof disposer === "function") disposers.push(disposer); },
-    inject(names, cb) { if (names.every((name) => Object.hasOwn(services, name))) cb(Object.assign(Object.create(ctx), services)); }
+    inject(names, cb) {
+      if (!names.every((name) => Object.hasOwn(services, name))) return;
+      const scope = Object.assign(Object.create(ctx), services);
+      if (names.includes("uiSession.sessionStatus")) scope.uiSession = { sessionStatus: services["uiSession.sessionStatus"] };
+      cb(scope);
+    }
   };
   function dispose() {
     if (disposed) return;
@@ -727,8 +732,36 @@ await scenario({ change: (services) => {
   advance(5000);
 });
 
-await scenario({ change: (services) => { delete services.uiSession; } }, ({ slots, commands, internals: { compat }, advance }) => {
+// Harness 0.3 exposes the status store only in scopes that inject the child service.
+await scenario({ change(services) {
+  services["uiSession.sessionStatus"] = services.uiSession.sessionStatus;
+  services.uiSession = new Proxy({}, {
+    get(target, key) {
+      if (key === "sessionStatus") throw new Error("cannot get uiSession.sessionStatus without inject");
+      return target[key];
+    }
+  });
+} }, async ({ slots, commands, services, status, notifications, internals: { compat }, advance }) => {
+  advance(20000);
+  assert.deepEqual(compat.getSnapshot(), []);
+  assert.equal(status.listeners.size, 4, "notice, row timing, billing and answer-now subscribe once each");
+  for (const id of ["rhine-todo", "rhine-status-time", "rhine-answer-now"]) assert.ok(hasSlot(slots, id), id);
+  document.hasFocus = () => false;
+  services.sessions.list.emit({ phase: "ready", byId: { a: { title: "Conversation" } } });
+  status.emit(new Map([["a", { running: true }]]));
+  status.emit(new Map([["a", { running: true, pendingInteraction: { kind: "plan-review" } }]]));
+  const todo = commands.find((command) => command.name === "todo");
+  assert.deepEqual((await todo.ui.options()).map((row) => row.group.name), ["pending"]);
+  status.emit(new Map([["a", { running: false, completionUnread: true }]]));
+  assert.deepEqual((await todo.ui.options()).map((row) => row.group.name), ["done"]);
+  assert.equal(notifications.length, 2);
+});
+for (const change of [
+  (services) => { delete services.uiSession; },
+  (services) => { services.uiSession = {}; } // Parent present, child service not loaded.
+]) await scenario({ change }, ({ slots, commands, internals: { compat }, advance }) => {
   assert.ok(!hasSlot(slots, "rhine-todo"));
+  assert.ok(hasSlot(slots, "rhine-billing") && hasSlot(slots, "rhine-effort"));
   assert.ok(!commands.some((command) => command.name === "todo"));
   assert.deepEqual(compat.getSnapshot(), []);
   advance(19999);
